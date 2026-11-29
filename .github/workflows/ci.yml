@@ -95,24 +95,54 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The last deployed commit is the newest successful run whose publish step
-          # actually ran (a publish skipped by the head-of-main check does not count).
-          base=""
-          for entry in $(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=30" \
-              --jq '.workflow_runs[] | "\(.id),\(.head_sha)"'); do
-            run_id="${entry%,*}"
-            publish="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" \
-              --jq '.jobs[] | select(.name == "Deploy to AWS (OIDC)") | .steps[] | select(.name == "Publish to S3 and invalidate CloudFront") | .conclusion')"
-            if [[ "$publish" == "success" ]]; then
-              base="${entry#*,}"
-              break
-            fi
-          done
-
-          if [[ -z "$base" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-            echo "No previous deployment found; deploying."
+          deploy() {
+            echo "$1; deploying."
             echo "site=true" >> "$GITHUB_OUTPUT"
             exit 0
+          }
+
+          # Compare with the last commit that tried to publish, whatever its run's result.
+          # If that publish did not succeed, S3 may hold a mix of versions, so always
+          # deploy: otherwise, reverting to the previous version would look like no change.
+          # Any doubt, including an API error, also deploys.
+          #
+          # The query returns the result of the newest attempt that tried to publish, or
+          # nothing. Skipped publishes and queued jobs do not count: a queued job checks
+          # the head of main before it publishes. All attempts are read (filter=all)
+          # because re-running an old run must not hide its earlier publish. The current
+          # attempt is ignored.
+          # shellcheck disable=SC2016 # $job and $publish are jq variables.
+          last_publish='
+            [.jobs[]
+              | select(.name == "Deploy to AWS (OIDC)")
+              | select("\(.run_id)/\(.run_attempt)" != "\(env.GITHUB_RUN_ID)/\(env.GITHUB_RUN_ATTEMPT)")
+              | . as $job
+              | ([.steps[]? | select(.name == "Publish to S3 and invalidate CloudFront")] | first) as $publish
+              | {attempt: .run_attempt, result: (
+                  if $job.status == "in_progress" then "in_progress"
+                  elif $job.status != "completed" or $job.conclusion == "skipped"
+                    or $publish.conclusion == "skipped" then "none"
+                  else $publish.conclusion // "unknown" end)}
+              | select(.result != "none")]
+            | sort_by(.attempt) | last | .result // empty'
+
+          runs="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=30" \
+            --jq '.workflow_runs[] | "\(.id) \(.head_sha)"')" || deploy "Could not list previous runs"
+
+          base=""
+          while read -r run_id sha; do
+            [[ -n "$run_id" ]] || continue
+            result="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?filter=all&per_page=100" \
+              --jq "$last_publish")" || deploy "Could not read the jobs of run ${run_id}"
+            case "$result" in
+              '') ;;
+              success) base="$sha"; break ;;
+              *) deploy "The last publish (${sha:0:7}) did not succeed (${result})" ;;
+            esac
+          done <<< "$runs"
+
+          if [[ -z "$base" ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            deploy "No previous deployment found"
           fi
 
           # Files that do not end up in dist/. Anything else counts as a site change.
